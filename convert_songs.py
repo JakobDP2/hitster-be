@@ -7,18 +7,20 @@ Gebruik (zonder terminal):
     en kies je "Ja" om de liedjes toe te voegen.
 
 Gebruik (met terminal, optioneel):
-    python convert_songs.py Wroclaw.csv
+    python convert_songs.py Wroclaw.csv --pack Wroclaw
     python convert_songs.py Wroclaw.csv --dry-run     (alleen tonen, niets wegschrijven)
-    python convert_songs.py Hitster_BE.xlsx --output songs.js
 
 - Bestaande liedjes in songs.js blijven staan; nieuwe worden achteraan toegevoegd
   en de id telt verder vanaf de hoogste bestaande id.
 - Liedjes die al in songs.js staan (zelfde Spotify-ID, of zelfde artiest + titel)
   worden overgeslagen.
+- Elk liedje krijgt een 'pack' (extension pack). Liedjes die nog geen pack hebben
+  krijgen automatisch pack "Basis".
 - Voor het wegschrijven wordt een backup gemaakt: songs.js.bak
 """
 
 import argparse
+import ast
 import json
 import re
 import shutil
@@ -36,6 +38,9 @@ KOLOMMEN = {
 }
 
 SPOTIFY_ID = re.compile(r"^[A-Za-z0-9]{22}$")
+
+# Naam voor liedjes die nog geen pack hebben (je oorspronkelijke set)
+BASIS_PACK = "Basis"
 
 
 # ---------- helpers ----------
@@ -86,35 +91,42 @@ def js_string(tekst):
     return json.dumps(tekst, ensure_ascii=False)
 
 
-def lees_js_string(literal):
-    """Zet een JS-string ('...' of "...") om naar gewone tekst (voor de dubbel-check)."""
-    inhoud = literal[1:-1]
-    return re.sub(r"\\(.)", r"\1", inhoud)
-
-
 # ---------- songs.js lezen ----------
+# (dezelfde lezer staat ook in convert_cards.py)
 
-STRING = r"""('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
-ENTRY = re.compile(
-    r"\{\s*id:\s*(\d+)\s*,\s*artist:\s*" + STRING + r"\s*,\s*title:\s*" + STRING +
-    r".*?uri:\s*" + STRING + r"\s*\}"
-)
+JS_STRING = r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*\""""
+JS_OBJECT = re.compile(r"\{(?:[^{}'\"]|" + JS_STRING + r")*\}")
+JS_VELD = re.compile(r"(\w+)\s*:\s*(" + JS_STRING + r"|-?\d+(?:\.\d+)?)")
+
+
+def lees_songs_js(tekst):
+    """Geeft een lijst van (match, velden) voor elk liedje in 'const songs = [...]'."""
+    begin, einde = tekst.find("["), tekst.rfind("];")
+    songs = []
+    for m in JS_OBJECT.finditer(tekst, begin, einde):
+        velden = {k: ast.literal_eval(v) for k, v in JS_VELD.findall(m.group(0))}
+        if "id" in velden:
+            songs.append((m, velden))
+    return songs
 
 
 def lees_bestaande(pad):
     if not pad.exists():
-        return "const songs = [\n];\n", -1, set(), set()
-
+        return "const songs = [\n];\n", []
     tekst = pad.read_text(encoding="utf-8")
     if tekst.rfind("];") == -1:
         sys.exit(f"FOUT: kon het einde van de lijst ('];') niet vinden in {pad}.")
+    return tekst, lees_songs_js(tekst)
 
-    max_id, uris, namen = -1, set(), set()
-    for m in ENTRY.finditer(tekst):
-        max_id = max(max_id, int(m.group(1)))
-        namen.add((normaliseer(lees_js_string(m.group(2))), normaliseer(lees_js_string(m.group(3)))))
-        uris.add(lees_js_string(m.group(4)))
-    return tekst, max_id, uris, namen
+
+def bestaande_packs(pad):
+    """{packnaam: aantal liedjes} uit songs.js."""
+    tellen = {}
+    if pad.exists():
+        for _, s in lees_songs_js(pad.read_text(encoding="utf-8")):
+            p = s.get("pack", BASIS_PACK)
+            tellen[p] = tellen.get(p, 0) + 1
+    return tellen
 
 
 # ---------- input lezen ----------
@@ -127,10 +139,14 @@ def lees_input(pad):
 
 # ---------- verwerken ----------
 
-def verwerk(input_pad, output_pad):
+def verwerk(input_pad, output_pad, pack):
     """Leest input + songs.js en bepaalt wat er toegevoegd wordt. Schrijft nog niets."""
     df = lees_input(input_pad)
-    tekst, max_id, uris, namen = lees_bestaande(output_pad)
+    tekst, bestaand = lees_bestaande(output_pad)
+    max_id = max((s["id"] for _, s in bestaand), default=-1)
+    uris = {s.get("uri") for _, s in bestaand}
+    namen = {(normaliseer(s.get("artist", "")), normaliseer(s.get("title", ""))) for _, s in bestaand}
+    zonder_pack = sum(1 for _, s in bestaand if "pack" not in s)
 
     nieuwe_regels, nieuwe_namen, overgeslagen = [], [], []
     volgend_id = max_id + 1
@@ -163,7 +179,7 @@ def verwerk(input_pad, output_pad):
 
         nieuwe_regels.append(
             f"  {{ id: {volgend_id}, artist: {js_string(a)}, title: {js_string(t)}, "
-            f"year: {jaar}, uri: \"{sid}\" }},"
+            f"year: {jaar}, uri: \"{sid}\", pack: {js_string(pack)} }},"
         )
         nieuwe_namen.append(f"{volgend_id}: {a} - {t} ({jaar})")
         uris.add(sid)
@@ -171,14 +187,25 @@ def verwerk(input_pad, output_pad):
         volgend_id += 1
 
     return {
-        "tekst": tekst, "max_id": max_id, "aantal_bestaand": len(uris) - len(nieuwe_regels),
-        "regels": nieuwe_regels, "namen": nieuwe_namen, "overgeslagen": overgeslagen,
+        "tekst": tekst, "max_id": max_id, "aantal_bestaand": len(bestaand),
+        "zonder_pack": zonder_pack, "pack": pack, "regels": nieuwe_regels, "namen": nieuwe_namen, "overgeslagen": overgeslagen,
     }
 
 
 def schrijf(resultaat, output_pad):
     """Voegt de nieuwe regels in vlak voor de laatste '];' en maakt een backup."""
     tekst = resultaat["tekst"]
+
+    # Eenmalig: liedjes zonder pack krijgen pack "Basis"
+    def voeg_pack_toe(m):
+        obj = m.group(0)
+        if re.search(r"\bpack\s*:", obj) or not re.search(r"\bid\s*:", obj):
+            return obj
+        return re.sub(r"\s*\}$", f", pack: {js_string(BASIS_PACK)} }}", obj)
+
+    begin, einde = tekst.find("["), tekst.rfind("];")
+    tekst = tekst[:begin] + JS_OBJECT.sub(voeg_pack_toe, tekst[begin:einde]) + tekst[einde:]
+
     einde = tekst.rfind("];")
     voor = tekst[:einde].rstrip()
     if voor.endswith("}"):           # vorige regel had geen komma
@@ -194,12 +221,14 @@ def samenvatting(r, input_pad, max_regels=25):
     """Tekst voor het bevestigingsvenster / de terminal."""
     delen = [f"songs.js bevat nu {r['aantal_bestaand']} liedjes (hoogste id {r['max_id']}).", ""]
     if r["regels"]:
-        delen.append(f"{len(r['regels'])} nieuwe liedjes uit '{input_pad.name}':")
+        delen.append(f"{len(r['regels'])} nieuwe liedjes uit '{input_pad.name}' -> pack \"{r['pack']}\":")
         delen += ["  " + n for n in r["namen"][:max_regels]]
         if len(r["namen"]) > max_regels:
             delen.append(f"  ... en nog {len(r['namen']) - max_regels} meer")
     else:
         delen.append(f"Geen nieuwe liedjes gevonden in '{input_pad.name}'.")
+    if r["zonder_pack"] and r["regels"]:
+        delen += ["", f"{r['zonder_pack']} bestaande liedjes zonder pack krijgen pack \"{BASIS_PACK}\"."]
     if r["overgeslagen"]:
         delen += ["", f"Overgeslagen ({len(r['overgeslagen'])}):"]
         delen += ["  " + s for s in r["overgeslagen"][:max_regels]]
@@ -212,7 +241,7 @@ def samenvatting(r, input_pad, max_regels=25):
 
 def main_venster():
     import tkinter as tk
-    from tkinter import filedialog, messagebox
+    from tkinter import filedialog, messagebox, simpledialog
 
     root = tk.Tk()
     root.withdraw()
@@ -230,8 +259,22 @@ def main_venster():
 
     input_pad = Path(gekozen)
     output_pad = map_script / "songs.js"
+
+    packs = bestaande_packs(output_pad)
+    lijst = "\n".join(f"  - {p} ({n} liedjes)" for p, n in packs.items()) or "  (nog geen)"
+    pack = simpledialog.askstring(
+        "Hitster - naam van de pack",
+        "Bij welke extension pack horen deze liedjes?\n\n"
+        f"Bestaande packs:\n{lijst}\n\n"
+        "Typ een nieuwe naam, of een bestaande om liedjes aan die pack toe te voegen:",
+        initialvalue=input_pad.stem, parent=root,
+    )
+    if not pack or not pack.strip():
+        return  # geannuleerd
+    pack = pack.strip()
+
     try:
-        r = verwerk(input_pad, output_pad)
+        r = verwerk(input_pad, output_pad, pack)
     except SystemExit as e:
         messagebox.showerror("Hitster", str(e), parent=root)
         return
@@ -261,6 +304,7 @@ def main_terminal(argv):
     p = argparse.ArgumentParser(description="Voeg liedjes uit een .csv/.xlsx toe aan songs.js")
     p.add_argument("input", help="Spotify-export (.csv) of Excel-bestand (.xlsx)")
     p.add_argument("--output", default="songs.js", help="songs.js om aan toe te voegen (standaard: songs.js)")
+    p.add_argument("--pack", help="Naam van de extension pack (standaard: naam van het bestand)")
     p.add_argument("--dry-run", action="store_true", help="Toon wat er zou gebeuren, zonder te schrijven")
     args = p.parse_args(argv)
 
@@ -268,7 +312,7 @@ def main_terminal(argv):
     if not input_pad.exists():
         sys.exit(f"FOUT: '{input_pad}' bestaat niet.")
 
-    r = verwerk(input_pad, output_pad)
+    r = verwerk(input_pad, output_pad, args.pack or input_pad.stem)
     print(samenvatting(r, input_pad, max_regels=10_000))
     if r["regels"] and not args.dry_run:
         schrijf(r, output_pad)
