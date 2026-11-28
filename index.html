@@ -74,6 +74,10 @@
         .status-warning { background-color: #ff9800; color: #000; box-shadow: 0 0 15px rgba(255, 152, 0, 0.4); animation: pulse-warning 2s infinite; } 
         .status-error { background-color: #f44336; color: white; box-shadow: 0 0 15px rgba(244, 67, 54, 0.4); } 
 
+        /* Rode box als herlaad-knop */
+        .status-reload { cursor: pointer; -webkit-tap-highlight-color: transparent; transition: transform 0.1s, background-color 0.2s; }
+        .status-reload:active { transform: scale(0.96); background-color: #d32f2f; }
+
         @keyframes pulse-warning { 0% { opacity: 1; } 50% { opacity: 0.8; } 100% { opacity: 1; } }
 
         .btn-next { 
@@ -90,15 +94,6 @@
 
         .btn-spotify { background-color: #1db954; color: white; font-weight: bold; border: none; padding: 15px 30px; font-size: 1.1rem; border-radius: 50px; margin-top: 50px;}
         
-        /* DEBUG BOX (zet DEBUG = false in het script om uit te zetten) */
-        #debug-box {
-            display: none; width: 100%; max-width: 350px; margin: -15px 0 25px 0;
-            padding: 10px 12px; border-radius: 8px; background: #2a1a1a; border: 1px solid #f44336;
-            color: #ffb4ab; font-family: Consolas, Menlo, monospace; font-size: 0.75rem;
-            text-align: left; white-space: pre-wrap; word-break: break-word;
-            max-height: 30vh; overflow-y: auto; user-select: text; -webkit-user-select: text;
-        }
-
         #loading-text { font-size: 1.2rem; color: #b3b3b3; margin-top: 20px; }
     </style>
 </head>
@@ -121,7 +116,6 @@
         <div id="status-box" class="status-normal">
             <p id="player-status" class="status-text"></p>
         </div>
-        <div id="debug-box"></div>
         
         <button id="btnNext" onclick="resetScanner()" class="btn-next">VOLGENDE KAART</button>
     </div>
@@ -149,16 +143,6 @@
         let isFatalError = false; 
         let lastVisibilityChange = Date.now();
 
-        // --- DEBUG ---
-        const DEBUG = true;        // op false zetten om de foutmelding-box te verbergen
-        let lastSdkError = null;   // laatste fout die de Spotify-speler zelf meldde
-        function songInfo() {
-            if (!currentSong) return "Kaart: (geen)";
-            return `Kaart #${currentSong.id}: ${currentSong.artist} - ${currentSong.title}` +
-                   (currentSong.pack ? ` [${currentSong.pack}]` : "") +
-                   `\nURI: spotify:track:${currentSong.uri}`;
-        }
-
         async function requestWakeLock() { try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (err) {} }
         
         document.addEventListener('visibilitychange', async () => { 
@@ -182,23 +166,7 @@
                 const duration = Date.now() - loadingStartTime;
                 if (duration > 7500) { // 7.5 seconden limiet
                     console.log("HEARTBEAT: Laden duurt te lang (" + duration + "ms). Trigger Fatal Error.");
-                    let reden = `HEARTBEAT: lied startte niet binnen 7,5 s (${duration} ms).\n` +
-                                `Spotify accepteerde het verzoek wel, maar de speler begon niet te spelen.`;
-                    loadingStartTime = 0;
-                    if (spotifyPlayer) {
-                        spotifyPlayer.getCurrentState().then(state => {
-                            if (!state) reden += `\nSpeler-status: leeg (speler niet actief op dit toestel?)`;
-                            else {
-                                const t = state.track_window && state.track_window.current_track;
-                                reden += `\nSpeler-status: ${state.paused ? "gepauzeerd" : "speelt"}` +
-                                         (state.loading ? ", nog aan het laden" : "") +
-                                         `\nHuidig nummer in speler: ${t ? t.name + " (" + t.uri + ")" : "geen"}`;
-                            }
-                            triggerFatalError(reden);
-                        }).catch(() => triggerFatalError(reden));
-                    } else {
-                        triggerFatalError(reden);
-                    }
+                    triggerFatalError();
                 }
             }
         }, 1000);
@@ -274,19 +242,9 @@
         }
 
         // --- FATAL ERROR STATE ---
-        function triggerFatalError(reden = "Onbekende oorzaak") {
+        function triggerFatalError() {
             if (isFatalError) return;
             isFatalError = true;
-
-            let detail = `${reden}\n\n${songInfo()}`;
-            if (lastSdkError) detail += `\n\nLaatste speler-fout (${lastSdkError.tijd}): ${lastSdkError.type} - ${lastSdkError.message}`;
-            detail += `\n\nOnline: ${navigator.onLine ? "ja" : "nee"} | deviceId: ${deviceId ? "ok" : "GEEN"} | ${new Date().toLocaleTimeString()}`;
-            console.error("FATAL ERROR:\n" + detail);
-            if (DEBUG) {
-                const dbg = document.getElementById('debug-box');
-                dbg.innerText = detail;
-                dbg.style.display = 'block';
-            }
             loadingStartTime = 0; // Timer resetten
             
             const box = document.getElementById('status-box');
@@ -294,7 +252,11 @@
             
             text.innerText = "HERLAAD DE PAGINA ↻";
             box.className = ''; 
-            box.classList.add('status-error'); 
+            box.classList.add('status-error', 'status-reload'); 
+
+            // De rode box wordt een knop die de pagina herlaadt
+            box.setAttribute('role', 'button');
+            box.onclick = () => window.location.reload();
             
             disableControls(true);
         }
@@ -349,18 +311,6 @@
                         document.getElementById('start-screen').style.display = 'flex';
                         transferPlayback(device_id, false);
                     }
-                });
-
-                // DEBUG: fouten van de Spotify-speler zelf onthouden
-                ['initialization_error', 'account_error', 'playback_error'].forEach(type => {
-                    player.addListener(type, ({ message }) => {
-                        lastSdkError = { type, message, tijd: new Date().toLocaleTimeString() };
-                        console.warn("SDK " + type + ": " + message);
-                    });
-                });
-                player.addListener('not_ready', ({ device_id }) => {
-                    lastSdkError = { type: 'not_ready', message: 'Speler offline gegaan (device ' + device_id + ')', tijd: new Date().toLocaleTimeString() };
-                    console.warn("SDK not_ready");
                 });
 
                 player.addListener('authentication_error', () => { localStorage.removeItem('access_token'); window.location.reload(); });
@@ -452,7 +402,7 @@
             }
             
             if(!deviceId) { 
-                triggerFatalError("Geen deviceId: de Spotify-speler in de browser is (nog) niet verbonden."); 
+                triggerFatalError(); 
                 return; 
             }
             
@@ -475,11 +425,7 @@
 
                 if (!res.ok) {
                     if (res.status === 401) { localStorage.removeItem('access_token'); window.location.reload(); return; }
-                    let spotifyMsg = "";
-                    try { const body = await res.json(); spotifyMsg = (body.error && (body.error.message + (body.error.reason ? " (" + body.error.reason + ")" : ""))) || JSON.stringify(body); } catch (_) {}
-                    const err = new Error(`Spotify gaf HTTP ${res.status}${spotifyMsg ? ": " + spotifyMsg : ""}`);
-                    err.name = "SpotifyHttpError";
-                    throw err;
+                    throw new Error(`Spotify Error: ${res.status}`);
                 }
                 
                 // Fetch gelukt! Maar we wachten op 'player_state_changed' om loadingStartTime op 0 te zetten
@@ -490,11 +436,7 @@
                 loadingStartTime = 0; // Resetten, want we gaan error tonen
                 
                 log("Fetch Error: " + e.message);
-                let reden;
-                if (e.name === "AbortError") reden = "TIMEOUT: Spotify antwoordde niet binnen 2,5 s op het play-verzoek.";
-                else if (e.name === "SpotifyHttpError") reden = "PLAY-VERZOEK GEWEIGERD: " + e.message;
-                else reden = `NETWERKFOUT bij play-verzoek: ${e.name}: ${e.message}`;
-                triggerFatalError(reden);
+                triggerFatalError();
             }
         }
 
